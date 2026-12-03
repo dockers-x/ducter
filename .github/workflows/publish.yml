@@ -1,0 +1,137 @@
+name: Publish Ducter container
+
+on:
+  push:
+    branches: [main]
+    paths: [Dockerfile, start-ducter.sh, .github/workflows/publish.yml]
+  schedule:
+    - cron: "7 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: ducter-container
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        id: checkout
+      - name: Select a stable upstream release
+        id: upstream
+        uses: actions/github-script@v9
+        with:
+          retries: 3
+          script: |
+            const {data: release} = await github.rest.repos.getLatestRelease({owner: 'wey-gu', repo: 'ducter'});
+            const match = /^v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/.exec(release.tag_name);
+            if (!match || release.prerelease || release.draft) throw new Error('Expected a stable Ducter version');
+            const version = match[1];
+            const assets = ['SHA256SUMS.txt', `ducter-${version}-linux-x64.tar.gz`];
+            for (const name of assets) {
+              if (!release.assets.some(asset => asset.name === name && asset.state === 'uploaded' && asset.size > 0)) {
+                throw new Error(`Upstream release is missing ${name}`);
+              }
+            }
+            core.setOutput('version', version);
+            core.setOutput('image', `ghcr.io/${context.repo.owner.toLowerCase()}/ducter:${version}`);
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v4
+      - name: Check for an existing image
+        id: registry
+        env:
+          IMAGE: ${{ steps.upstream.outputs.image }}
+        run: |
+          if result=$(docker buildx imagetools inspect "$IMAGE" 2>&1); then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$result" == *"not found"* || "$result" == *"manifest unknown"* ]]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          else
+            printf '%s\n' "$result" >&2
+            exit 1
+          fi
+      - name: Build Linux amd64
+        if: steps.registry.outputs.exists == 'false'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          tags: ${{ steps.upstream.outputs.image }}
+          build-args: DUCTER_VERSION=${{ steps.upstream.outputs.version }}
+          load: true
+      - name: Verify the binary, health and device gate
+        if: steps.registry.outputs.exists == 'false'
+        env:
+          IMAGE: ${{ steps.upstream.outputs.image }}
+          DUCTER_VERSION: ${{ steps.upstream.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$(docker run --rm "$IMAGE" version)" == "ducter $DUCTER_VERSION ("*"linux-x64)" ]]
+          container=$(docker run -d -p 127.0.0.1::8080 "$IMAGE")
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          address="http://$(docker port "$container" 8080/tcp)"
+          curl -fsS --retry 12 --retry-connrefused --retry-delay 1 --max-time 3 "$address/health" | jq -e '.ok == true'
+          curl -fsS "$address/pair" -o /dev/null
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' "$address/api/me")" == 401 ]]
+      - name: Push the verified image
+        if: steps.registry.outputs.exists == 'false'
+        env:
+          IMAGE: ${{ steps.upstream.outputs.image }}
+        run: docker push "$IMAGE"
+      - name: Verify the published digest
+        id: published
+        env:
+          IMAGE: ${{ steps.upstream.outputs.image }}
+        run: |
+          for attempt in 1 2 3; do
+            if digest=$(docker buildx imagetools inspect "$IMAGE" --format '{{.Manifest.Digest}}') &&
+                [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [[ "$attempt" != 3 ]]; then sleep 3; fi
+          done
+          echo "Unable to verify the digest for $IMAGE" >&2
+          exit 1
+      - name: Record update history and schedule activity
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        env:
+          DUCTER_VERSION: ${{ steps.upstream.outputs.version }}
+          IMAGE: ${{ steps.upstream.outputs.image }}
+          DIGEST: ${{ steps.published.outputs.digest }}
+          CHECK_RESULT: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git pull --rebase origin main
+          mkdir -p .workflows
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          checked_at=$(date -u +%FT%TZ)
+          printf '%s\t%s\t%s\n' "$checked_at" "$CHECK_RESULT" "$run_url" > .workflows/last-check.tsv
+          if [[ -n "$DIGEST" ]]; then
+            history=.workflows/update-history.tsv
+            if [[ ! -f "$history" ]]; then
+              printf 'version\tupstream\timage\tdigest\tverified_at\trun\n' > "$history"
+            fi
+            if ! awk -F '\t' -v version="$DUCTER_VERSION" -v digest="$DIGEST" \
+                '$1 == version && $4 == digest {seen=1} END {exit !seen}' "$history"; then
+              upstream="https://github.com/wey-gu/ducter/releases/tag/v$DUCTER_VERSION"
+              printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "$DUCTER_VERSION" "$upstream" "$IMAGE" "$DIGEST" "$checked_at" "$run_url" >> "$history"
+            fi
+          fi
+          git add .workflows/
+          git commit -m 'chore: record Ducter container update check [skip ci]'
+          git push origin HEAD:main
