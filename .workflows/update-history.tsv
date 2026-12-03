@@ -1,0 +1,2 @@
+version	upstream	image	digest	verified_at	run
+0.1.154	https://github.com/wey-gu/ducter/releases/tag/v0.1.154	ghcr.io/dockers-x/ducter:0.1.154	sha256:687d20559b4fd6d50a3b14cb899425184018ed8407a8f5e1fedb878d9855a710	2026-12-03T12:05:30Z	https://github.com/dockers-x/ducter/actions/runs/47102052635/attempts/1
